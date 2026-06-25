@@ -1,0 +1,1839 @@
+13
+The Virtual Filesystem
+TplyhetheVirtual
+Filesystem (sometimes called the Virtual File Switch or more commonly simVFS) is the subsystem of the kernel that implements the file and filesystem-related
+interfaces provided to user-space programs.All filesystems rely on the VFS to enable them
+not only to coexist, but also to interoperate.This enables programs to use standard Unix
+system calls to read and write to different filesystems, even on different media, as shown in
+Figure 13.1.
+
+hard disk with ext3
+VFS
+
+cp(1)
+
+removable disk
+with ext2
+
+Figure 13.1 The VFS in action: Using the cp(1) utility to move
+data from a hard disk mounted as ext3 to a removable disk mounted
+as ext2. Two different filesystems, two different media, one VFS.
+
+Common Filesystem Interface
+The VFS is the glue that enables system calls such as open(), read(), and write()to
+work regardless of the filesystem or underlying physical medium.These days, that might
+not sound novel—we have long been taking such a feature for granted—but it is a non-
+
+www.it-ebooks.info
+
+262
+
+Chapter 13 The Virtual Filesystem
+
+trivial feat for such generic system calls to work across many diverse filesystems and varying media. More so, the system calls work between these different filesystems and media—
+we can use standard system calls to copy or move files from one filesystem to another. In
+older operating systems, such as DOS, this would never have worked; any access to a nonnative filesystem required special tools. It is only because modern operating systems, such
+as Linux, abstract access to the filesystems via a virtual interface that such interoperation
+and generic access is possible.
+New filesystems and new varieties of storage media can find their way into Linux, and
+programs need not be rewritten or even recompiled. In this chapter, we will discuss the
+VFS, which provides the abstraction allowing myriad filesystems to behave as one. In the
+next chapter, we will discuss the block I/O layer, which allows various storage devices—
+CD to Blu-ray discs to hard drives to CompactFlash.Together, the VFS and the block I/O
+layer provide the abstractions, interfaces, and glue that allow user-space programs to issue
+generic system calls to access files via a uniform naming policy on any filesystem, which
+itself exists on any storage medium.
+
+Filesystem Abstraction Layer
+Such a generic interface for any type of filesystem is feasible only because the kernel
+implements an abstraction layer around its low-level filesystem interface.This abstraction
+layer enables Linux to support different filesystems, even if they differ in supported features or behavior.This is possible because the VFS provides a common file model that can
+represent any filesystem’s general feature set and behavior. Of course, it is biased toward
+Unix-style filesystems. (You see what constitutes a Unix-style filesystem later in this chapter.) Regardless, wildly differing filesystem types are still supportable in Linux, from
+DOS’s FAT to Windows’s NTFS to many Unix-style and Linux-specific filesystems.
+The abstraction layer works by defining the basic conceptual interfaces and data structures that all filesystems support.The filesystems mold their view of concepts such as “this
+is how I open files” and “this is what a directory is to me” to match the expectations of the
+VFS.The actual filesystem code hides the implementation details.To the VFS layer and the
+rest of the kernel, however, each filesystem looks the same.They all support notions such
+as files and directories, and they all support operations such as creating and deleting files.
+The result is a general abstraction layer that enables the kernel to support many types
+of filesystems easily and cleanly.The filesystems are programmed to provide the abstracted
+interfaces and data structures the VFS expects; in turn, the kernel easily works with any
+filesystem and the exported user-space interface seamlessly works on any filesystem.
+In fact, nothing in the kernel needs to understand the underlying details of the filesystems, except the filesystems themselves. For example, consider a simple user-space program that does
+ret = write (fd, buf, len);
+
+This system call writes the len bytes pointed to by buf into the current position in the
+file represented by the file descriptor fd.This system call is first handled by a generic
+
+www.it-ebooks.info
+
+Unix Filesystems
+
+sys_write() system call that determines the actual file writing method for the filesystem
+on which fd resides.The generic write system call then invokes this method, which is part
+
+of the filesystem implementation, to write the data to the media (or whatever this filesystem does on write). Figure 13.2 shows the flow from user-space’s write() call through
+the data arriving on the physical media. On one side of the system call is the genericVFS
+interface, providing the frontend to user-space; on the other side of the system call is the
+filesystem-specific backend, dealing with the implementation details.The rest of this chapter looks at how theVFS achieves this abstraction and provides its interfaces.
+
+write( )
+
+sys_write( )
+
+filesystem’s
+write method
+
+user-space
+
+VFS
+
+filesystem
+
+physical media
+
+The flow of data from user-space issuing a write() call, through the
+VFS’s generic system call, into the filesystem’s specific write method, and finally
+arriving at the physical media.
+
+Figure 13.2
+
+Unix Filesystems
+Historically, Unix has provided four basic filesystem-related abstractions: files, directory
+entries, inodes, and mount points.
+A filesystem is a hierarchical storage of data adhering to a specific structure. Filesystems
+contain files, directories, and associated control information.Typical operations performed
+on filesystems are creation, deletion, and mounting. In Unix, filesystems are mounted at a
+specific mount point in a global hierarchy known as a namespace.1 This enables all
+mounted filesystems to appear as entries in a single tree. Contrast this single, unified tree
+with the behavior of DOS and Windows, which break the file namespace up into drive
+letters, such as C:.This breaks the namespace up among device and partition boundaries,
+“leaking” hardware details into the filesystem abstraction.As this delineation may be arbitrary and even confusing to the user, it is inferior to Linux’s unified namespace.
+A file is an ordered string of bytes.The first byte marks the beginning of the file, and
+the last byte marks the end of the file. Each file is assigned a human-readable name for
+identification by both the system and the user.Typical file operations are read, write,
+
+1
+
+Recently, Linux has made this hierarchy per-process, to give a unique namespace to each process.
+Because each process inherits its parent’s namespace (unless you specify otherwise), there is seemingly one global namespace.
+
+www.it-ebooks.info
+
+263
+
+264
+
+Chapter 13 The Virtual Filesystem
+
+create, and delete.The Unix concept of the file is in stark contrast to record-oriented
+filesystems, such as OpenVMS’s Files-11. Record-oriented filesystems provide a richer,
+more structured representation of files than Unix’s simple byte-stream abstraction, at the
+cost of simplicity and flexibility.
+Files are organized in directories.A directory is analogous to a folder and usually contains related files. Directories can also contain other directories, called subdirectories. In
+this fashion, directories may be nested to form paths. Each component of a path is called a
+directory entry.A path example is /home/wolfman/butter—the root directory /, the directories home and wolfman, and the file butter are all directory entries, called dentries. In
+Unix, directories are actually normal files that simply list the files contained therein.
+Because a directory is a file to the VFS, the same operations performed on files can be
+performed on directories.
+Unix systems separate the concept of a file from any associated information about it,
+such as access permissions, size, owner, creation time, and so on.This information is sometimes called file metadata (that is, data about the file’s data) and is stored in a separate data
+structure from the file, called the inode.This name is short for index node, although these
+days the term inode is much more ubiquitous.
+All this information is tied together with the filesystem’s own control information,
+which is stored in the superblock.The superblock is a data structure containing information
+about the filesystem as a whole. Sometimes the collective data is referred to as filesystem
+metadata. Filesystem metadata includes information about both the individual files and the
+filesystem as a whole.
+Traditionally, Unix filesystems implement these notions as part of their physical ondisk layout. For example, file information is stored as an inode in a separate block on the
+disk; directories are files; control information is stored centrally in a superblock, and so
+on.The Unix file concepts are physically mapped on to the storage medium.The Linux
+VFS is designed to work with filesystems that understand and implement such concepts.
+Non-Unix filesystems, such as FAT or NTFS, still work in Linux, but their filesystem
+code must provide the appearance of these concepts. For example, even if a filesystem
+does not support distinct inodes, it must assemble the inode data structure in memory as
+if it did. Or if a filesystem treats directories as a special object, to the VFS they must represent directories as mere files. Often, this involves some special processing done on-the-fly
+by the non-Unix filesystems to cope with the Unix paradigm and the requirements of
+the VFS. Such filesystems still work, however, and the overhead is not unreasonable.
+
+www.it-ebooks.info
+
+VFS Objects and Their Data Structures
+
+VFS Objects and Their Data Structures
+The VFS is object-oriented.2 A family of data structures represents the common file
+model.These data structures are akin to objects. Because the kernel is programmed
+strictly in C, without the benefit of a language directly supporting object-oriented paradigms, the data structures are represented as C structures.The structures contain both data
+and pointers to filesystem-implemented functions that operate on the data.
+The four primary object types of the VFS are
+n
+
+n
+
+n
+
+n
+
+The superblock object, which represents a specific mounted filesystem.
+The inode object, which represents a specific file.
+The dentry object, which represents a directory entry, which is a single component
+of a path.
+The file object, which represents an open file as associated with a process.
+
+Note that because the VFS treats directories as normal files, there is not a specific
+directory object. Recall from earlier in this chapter that a dentry represents a component
+in a path, which might include a regular file. In other words, a dentry is not the same as a
+directory, but a directory is just another kind of file. Got it?
+An operations object is contained within each of these primary objects.These objects
+describe the methods that the kernel invokes against the primary objects:
+n
+
+n
+
+n
+
+n
+
+The super_operations object, which contains the methods that the kernel can
+invoke on a specific filesystem, such as write_inode() and sync_fs()
+The inode_operations object, which contains the methods that the kernel can
+invoke on a specific file, such as create() and link()
+The dentry_operations object, which contains the methods that the kernel can
+invoke on a specific directory entry, such as d_compare() and d_delete()
+The file_operations object, which contains the methods that a process can
+invoke on an open file, such as read() and write()
+
+The operations objects are implemented as a structure of pointers to functions that
+operate on the parent object. For many methods, the objects can inherit a generic function if basic functionality is sufficient. Otherwise, the specific instance of the particular
+filesystem fills in the pointers with its own filesystem-specific methods.
+
+2
+
+People often miss this, or even deny it, but there are many examples of object-oriented programming
+in the kernel. Although the kernel developers may shun C++ and other explicitly object-oriented languages, thinking in terms of objects is often useful. The VFS is a good example of how to do clean and
+efficient OOP in C, which is a language that lacks any OOP constructs.
+
+www.it-ebooks.info
+
+265
+
+266
+
+Chapter 13 The Virtual Filesystem
+
+Again, note that objects refer to structures—not explicit class types, such as those in
+C++ or Java.These structures, however, represent specific instances of an object, their
+associated data, and methods to operate on themselves.They are very much objects.
+The VFS loves structures, and it is comprised of a couple more than the primary
+objects previously discussed. Each registered filesystem is represented by a
+file_system_type structure.This object describes the filesystem and its capabilities. Furthermore, each mount point is represented by the vfsmount structure.This structure contains information about the mount point, such as its location and mount flags.
+Finally, two per-process structures describe the filesystem and files associated with a
+process.They are, respectively, the fs_struct structure and the file structure.
+The rest of this chapter discusses these objects and the role they play in implementing
+the VFS layer.
+
+The Superblock Object
+The superblock object is implemented by each filesystem and is used to store information
+describing that specific filesystem.This object usually corresponds to the filesystem
+superblock or the filesystem control block, which is stored in a special sector on disk (hence
+the object’s name). Filesystems that are not disk-based (a virtual memory–based filesystem, such as sysfs, for example) generate the superblock on-the-fly and store it in memory.
+The superblock object is represented by struct super_block and defined in
+<linux/fs.h>. Here is what it looks like, with comments describing each entry:
+struct super_block {
+struct list_head
+s_list;
+/* list of all superblocks */
+dev_t
+s_dev;
+/* identifier */
+unsigned long
+s_blocksize;
+/* block size in bytes */
+unsigned char
+s_blocksize_bits; /* block size in bits */
+unsigned char
+s_dirt;
+/* dirty flag */
+unsigned long long
+s_maxbytes;
+/* max file size */
+struct file_system_type s_type;
+/* filesystem type */
+struct super_operations s_op;
+/* superblock methods */
+struct dquot_operations *dq_op;
+/* quota methods */
+struct quotactl_ops
+*s_qcop;
+/* quota control methods */
+struct export_operations *s_export_op;
+/* export methods */
+unsigned long
+s_flags;
+/* mount flags */
+unsigned long
+s_magic;
+/* filesystem’s magic number */
+struct dentry
+*s_root;
+/* directory mount point */
+struct rw_semaphore
+s_umount;
+/* unmount semaphore */
+struct semaphore
+s_lock;
+/* superblock semaphore */
+int
+s_count;
+/* superblock ref count */
+int
+s_need_sync;
+/* not-yet-synced flag */
+atomic_t
+s_active;
+/* active reference count */
+void
+*s_security;
+/* security module */
+struct xattr_handler
+**s_xattr;
+/* extended attribute handlers */
+
+www.it-ebooks.info
+
+Superblock Operations
+
+struct list_head
+struct list_head
+struct list_head
+struct list_head
+struct hlist_head
+struct list_head
+struct list_head
+int
+struct block_device
+struct mtd_info
+struct list_head
+struct quota_info
+int
+wait_queue_head_t
+char
+void
+fmode_t
+struct semaphore
+u32
+char
+char
+
+s_inodes;
+/* list of inodes */
+s_dirty;
+/* list of dirty inodes */
+s_io;
+/* list of writebacks */
+s_more_io;
+/* list of more writeback */
+s_anon;
+/* anonymous dentries */
+s_files;
+/* list of assigned files */
+s_dentry_lru;
+/* list of unused dentries */
+s_nr_dentry_unused; /* number of dentries on list */
+*s_bdev;
+/* associated block device */
+*s_mtd;
+/* memory disk information */
+s_instances;
+/* instances of this fs */
+s_dquot;
+/* quota-specific options */
+s_frozen;
+/* frozen status */
+s_wait_unfrozen; /* wait queue on freeze */
+s_id[32];
+/* text name */
+*s_fs_info;
+/* filesystem-specific info */
+s_mode;
+/* mount permissions */
+s_vfs_rename_sem; /* rename semaphore */
+s_time_gran;
+/* granularity of timestamps */
+*s_subtype;
+/* subtype name */
+*s_options;
+/* saved mount options */
+
+};
+
+The code for creating, managing, and destroying superblock objects lives in
+fs/super.c.A superblock object is created and initialized via the alloc_super() func-
+
+tion.When mounted, a filesystem invokes this function, reads its superblock off of the
+disk, and fills in its superblock object.
+
+Superblock Operations
+The most important item in the superblock object is s_op, which is a pointer to the
+superblock operations table.The superblock operations table is represented by struct
+super_operations and is defined in <linux/fs.h>. It looks like this:
+struct super_operations {
+struct inode *(*alloc_inode)(struct super_block *sb);
+void (*destroy_inode)(struct inode *);
+void (*dirty_inode) (struct inode *);
+int (*write_inode) (struct inode *, int);
+void (*drop_inode) (struct inode *);
+void (*delete_inode) (struct inode *);
+void (*put_super) (struct super_block *);
+void (*write_super) (struct super_block *);
+int (*sync_fs)(struct super_block *sb, int wait);
+int (*freeze_fs) (struct super_block *);
+int (*unfreeze_fs) (struct super_block *);
+
+www.it-ebooks.info
+
+267
+
+268
+
+Chapter 13 The Virtual Filesystem
+
+int (*statfs) (struct dentry *, struct kstatfs *);
+int (*remount_fs) (struct super_block *, int *, char *);
+void (*clear_inode) (struct inode *);
+void (*umount_begin) (struct super_block *);
+int (*show_options)(struct seq_file *, struct vfsmount *);
+int (*show_stats)(struct seq_file *, struct vfsmount *);
+ssize_t (*quota_read)(struct super_block *, int, char *, size_t, loff_t);
+ssize_t (*quota_write)(struct super_block *, int, const char *, size_t, loff_t);
+int (*bdev_try_to_free_page)(struct super_block*, struct page*, gfp_t);
+};
+
+Each item in this structure is a pointer to a function that operates on a superblock
+object.The superblock operations perform low-level operations on the filesystem and
+its inodes.
+When a filesystem needs to perform an operation on its superblock, it follows the
+pointers from its superblock object to the desired method. For example, if a filesystem
+wanted to write to its superblock, it would invoke
+sb->s_op->write_super(sb);
+
+In this call, sb is a pointer to the filesystem’s superblock. Following that pointer into
+s_op yields the superblock operations table and ultimately the desired write_super()
+function, which is then invoked. Note how the write_super() call must be passed a
+superblock, despite the method being associated with one.This is because of the lack of
+object-oriented support in C. In C++, a call such as the following would suffice:
+sb.write_super();
+
+In C, there is no way for the method to easily obtain its parent, so you have to pass it.
+Let’s take a look at some of the superblock operations that are specified by
+super_operations:
+n
+
+struct inode * alloc_inode(struct super_block *sb)
+
+Creates and initializes a new inode object under the given superblock.
+n
+
+void destroy_inode(struct inode *inode)
+
+Deallocates the given inode.
+n
+
+void dirty_inode(struct inode *inode)
+
+Invoked by the VFS when an inode is dirtied (modified). Journaling filesystems such
+as ext3 and ext4 use this function to perform journal updates.
+n
+
+void write_inode(struct inode *inode, int wait)
+
+Writes the given inode to disk.The wait parameter specifies whether the operation
+should be synchronous.
+n
+
+void drop_inode(struct inode *inode)
+
+www.it-ebooks.info
+
+Superblock Operations
+
+Called by the VFS when the last reference to an inode is dropped. Normal Unix
+filesystems do not define this function, in which case the VFS simply deletes the
+inode.
+n
+
+void delete_inode(struct inode *inode)
+
+Deletes the given inode from the disk.
+n
+
+void put_super(struct super_block *sb)
+
+Called by the VFS on unmount to release the given superblock object.The caller
+must hold the s_lock lock.
+n
+
+void write_super(struct super_block *sb)
+
+Updates the on-disk superblock with the specified superblock.The VFS uses this
+function to synchronize a modified in-memory superblock with the disk.The caller
+must hold the s_lock lock.
+n
+
+int sync_fs(struct super_block *sb, int wait)
+
+Synchronizes filesystem metadata with the on-disk filesystem.The wait parameter
+specifies whether the operation is synchronous.
+n
+
+void write_super_lockfs(struct super_block *sb)
+
+Prevents changes to the filesystem, and then updates the on-disk superblock with
+the specified superblock. It is currently used by LVM (the LogicalVolume Manager).
+n
+
+void unlockfs(struct super_block *sb)
+
+Unlocks the filesystem against changes as done by write_super_lockfs().
+n
+
+int statfs(struct super_block *sb, struct statfs *statfs)
+
+Called by the VFS to obtain filesystem statistics.The statistics related to the given
+filesystem are placed in statfs.
+n
+
+int remount_fs(struct super_block *sb, int *flags, char *data)
+
+Called by the VFS when the filesystem is remounted with new mount options.The
+caller must hold the s_lock lock.
+n
+
+void clear_inode(struct inode *inode)
+
+Called by the VFS to release the inode and clear any pages containing related data.
+n
+
+void umount_begin(struct super_block *sb)
+
+Called by the VFS to interrupt a mount operation. It is used by network filesystems,
+such as NFS.
+All these functions are invoked by the VFS, in process context.All except
+dirty_inode() may all block if needed.
+
+Some of these functions are optional; a specific filesystem can then set its value in the
+superblock operations structure to NULL. If the associated pointer is NULL, the VFS either
+calls a generic function or does nothing, depending on the operation.
+
+www.it-ebooks.info
+
+269
+
+270
+
+Chapter 13 The Virtual Filesystem
+
+The Inode Object
+The inode object represents all the information needed by the kernel to manipulate a file
+or directory. For Unix-style filesystems, this information is simply read from the on-disk
+inode. If a filesystem does not have inodes, however, the filesystem must obtain the information from wherever it is stored on the disk. Filesystems without inodes generally store
+file-specific information as part of the file; unlike Unix-style filesystems, they do not separate file data from its control information. Some modern filesystems do neither and store
+file metadata as part of an on-disk database.Whatever the case, the inode object is constructed in memory in whatever manner is applicable to the filesystem.
+The inode object is represented by struct inode and is defined in <linux/fs.h>.
+Here is the structure, with comments describing each entry:
+struct inode {
+struct hlist_node
+i_hash;
+/* hash list */
+struct list_head
+i_list;
+/* list of inodes */
+struct list_head
+i_sb_list;
+/* list of superblocks */
+struct list_head
+i_dentry;
+/* list of dentries */
+unsigned long
+i_ino;
+/* inode number */
+atomic_t
+i_count;
+/* reference counter */
+unsigned int
+i_nlink;
+/* number of hard links */
+uid_t
+i_uid;
+/* user id of owner */
+gid_t
+i_gid;
+/* group id of owner */
+kdev_t
+i_rdev;
+/* real device node */
+u64
+i_version;
+/* versioning number */
+loff_t
+i_size;
+/* file size in bytes */
+seqcount_t
+i_size_seqcount;
+/* serializer for i_size */
+struct timespec
+i_atime;
+/* last access time */
+struct timespec
+i_mtime;
+/* last modify time */
+struct timespec
+i_ctime;
+/* last change time */
+unsigned int
+i_blkbits;
+/* block size in bits */
+blkcnt_t
+i_blocks;
+/* file size in blocks */
+unsigned short
+i_bytes;
+/* bytes consumed */
+umode_t
+i_mode;
+/* access permissions */
+spinlock_t
+i_lock;
+/* spinlock */
+struct rw_semaphore
+i_alloc_sem;
+/* nests inside of i_sem */
+struct semaphore
+i_sem;
+/* inode semaphore */
+struct inode_operations *i_op;
+/* inode ops table */
+struct file_operations *i_fop;
+/* default inode ops */
+struct super_block
+*i_sb;
+/* associated superblock */
+struct file_lock
+*i_flock;
+/* file lock list */
+struct address_space
+*i_mapping;
+/* associated mapping */
+struct address_space
+i_data;
+/* mapping for device */
+struct dquot
+*i_dquot[MAXQUOTAS]; /* disk quotas for inode */
+struct list_head
+i_devices;
+/* list of block devices */
+union {
+
+www.it-ebooks.info
+
+Inode Operations
+
+struct pipe_inode_info
+struct block_device
+struct cdev
+};
+unsigned long
+struct dnotify_struct
+struct list_head
+struct mutex
+unsigned long
+unsigned long
+unsigned int
+atomic_t
+void
+void
+
+*i_pipe;
+*i_bdev;
+*i_cdev;
+
+/* pipe information */
+/* block device driver */
+/* character device driver */
+
+i_dnotify_mask;
+*i_dnotify;
+inotify_watches;
+inotify_mutex;
+i_state;
+dirtied_when;
+i_flags;
+i_writecount;
+*i_security;
+*i_private;
+
+/* directory notify mask */
+/* dnotify */
+/* inotify watches */
+/* protects inotify_watches */
+/* state flags */
+/* first dirtying time */
+/* filesystem flags */
+/* count of writers */
+/* security module */
+/* fs private pointer */
+
+};
+
+An inode represents each file on a filesystem, but the inode object is constructed in
+memory only as files are accessed.This includes special files, such as device files or pipes.
+Consequently, some of the entries in struct inode are related to these special files. For
+example, the i_pipe entry points to a named pipe data structure, i_bdev points to a
+block device structure, and i_cdev points to a character device structure.These three
+pointers are stored in a union because a given inode can represent only one of these (or
+none of them) at a time.
+It might occur that a given filesystem does not support a property represented in the
+inode object. For example, some filesystems might not record an access timestamp. In that
+case, the filesystem is free to implement the feature however it sees fit; it can store zero for
+i_atime, make i_atime equal to i_mtime, update i_atime in memory but never flush it
+back to disk, or whatever else the filesystem implementer decides.
+
+Inode Operations
+As with the superblock operations, the inode_operations member is important. It
+describes the filesystem’s implemented functions that the VFS can invoke on an inode.As
+with the superblock, inode operations are invoked via
+i->i_op->truncate(i)
+
+In this call, i is a reference to a particular inode. In this case, the truncate() operation
+defined by the filesystem on which i exists is called on the given inode.The
+inode_operations structure is defined in <linux/fs.h>:
+struct inode_operations {
+int (*create) (struct inode *,struct dentry *,int, struct nameidata *);
+struct dentry * (*lookup) (struct inode *,struct dentry *, struct nameidata *);
+int (*link) (struct dentry *,struct inode *,struct dentry *);
+int (*unlink) (struct inode *,struct dentry *);
+int (*symlink) (struct inode *,struct dentry *,const char *);
+
+www.it-ebooks.info
+
+271
+
+272
+
+Chapter 13 The Virtual Filesystem
+
+int (*mkdir) (struct inode *,struct dentry *,int);
+int (*rmdir) (struct inode *,struct dentry *);
+int (*mknod) (struct inode *,struct dentry *,int,dev_t);
+int (*rename) (struct inode *, struct dentry *,
+struct inode *, struct dentry *);
+int (*readlink) (struct dentry *, char __user *,int);
+void * (*follow_link) (struct dentry *, struct nameidata *);
+void (*put_link) (struct dentry *, struct nameidata *, void *);
+void (*truncate) (struct inode *);
+int (*permission) (struct inode *, int);
+int (*setattr) (struct dentry *, struct iattr *);
+int (*getattr) (struct vfsmount *mnt, struct dentry *, struct kstat *);
+int (*setxattr) (struct dentry *, const char *,const void *,size_t,int);
+ssize_t (*getxattr) (struct dentry *, const char *, void *, size_t);
+ssize_t (*listxattr) (struct dentry *, char *, size_t);
+int (*removexattr) (struct dentry *, const char *);
+void (*truncate_range)(struct inode *, loff_t, loff_t);
+long (*fallocate)(struct inode *inode, int mode, loff_t offset,
+loff_t len);
+int (*fiemap)(struct inode *, struct fiemap_extent_info *, u64 start,
+u64 len);
+};
+
+The following interfaces constitute the various functions that the VFS may perform, or
+ask a specific filesystem to perform, on a given inode:
+n
+
+int create(struct inode *dir, struct dentry *dentry, int mode)
+
+TheVFS calls this function from the creat() and open() system calls to create a new
+inode associated with the given dentry object with the specified initial access mode.
+n
+
+struct dentry * lookup(struct inode *dir, struct dentry *dentry)
+
+This function searches a directory for an inode corresponding to a filename specified in the given dentry.
+n
+
+int link(struct dentry *old_dentry,
+struct inode *dir,
+struct dentry *dentry)
+
+Invoked by the link() system call to create a hard link of the file old_dentry in
+the directory dir with the new filename dentry.
+n
+
+int unlink(struct inode *dir,
+struct dentry *dentry)
+
+Called from the unlink() system call to remove the inode specified by the directory entry dentry from the directory dir.
+
+www.it-ebooks.info
+
+Inode Operations
+
+n
+
+int symlink(struct inode *dir,
+struct dentry *dentry,
+const char *symname)
+
+Called from the symlink() system call to create a symbolic link named symname to
+the file represented by dentry in the directory dir.
+n
+
+int mkdir(struct inode *dir,
+struct dentry *dentry,
+int mode)
+
+Called from the mkdir() system call to create a new directory with the given initial mode.
+n
+
+int rmdir(struct inode *dir,
+struct dentry *dentry)
+
+Called by the rmdir() system call to remove the directory referenced by dentry
+from the directory dir.
+n
+
+int mknod(struct inode *dir,
+struct dentry *dentry,
+int mode, dev_t rdev)
+
+Called by the mknod() system call to create a special file (device file, named pipe, or
+socket).The file is referenced by the device rdev and the directory entry dentry in
+the directory dir.The initial permissions are given via mode.
+n
+
+int rename(struct inode *old_dir,
+struct dentry *old_dentry,
+struct inode *new_dir,
+struct dentry *new_dentry)
+
+Called by the VFS to move the file specified by old_dentry from the old_dir
+directory to the directory new_dir, with the filename specified by new_dentry.
+n
+
+int readlink(struct dentry *dentry,
+char *buffer, int buflen)
+
+Called by the readlink() system call to copy at most buflen bytes of the full path
+associated with the symbolic link specified by dentry into the specified buffer.
+n
+
+int follow_link(struct dentry *dentry,
+struct nameidata *nd)
+
+Called by the VFS to translate a symbolic link to the inode to which it points.The
+link pointed at by dentry is translated, and the result is stored in the nameidata
+structure pointed at by nd.
+n
+
+int put_link(struct dentry *dentry,
+struct nameidata *nd)
+
+Called by the VFS to clean up after a call to follow_link().
+
+www.it-ebooks.info
+
+273
+
+274
+
+Chapter 13 The Virtual Filesystem
+
+n
+
+void truncate(struct inode *inode)
+
+Called by the VFS to modify the size of the given file. Before invocation, the inode’s
+i_size field must be set to the desired new size.
+n
+
+int permission(struct inode *inode, int mask)
+
+Checks whether the specified access mode is allowed for the file referenced by
+inode.This function returns zero if the access is allowed and a negative error code
+otherwise. Most filesystems set this field to NULL and use the generic VFS method,
+which simply compares the mode bits in the inode’s objects to the given mask.
+More complicated filesystems, such as those supporting access control lists (ACLs),
+have a specific permission() method.
+n
+
+int setattr(struct dentry *dentry,
+struct iattr *attr)
+
+Called from notify_change() to notify a “change event” after an inode has been
+modified.
+n
+
+int getattr(struct vfsmount *mnt,
+struct dentry *dentry,
+struct kstat *stat)
+
+Invoked by the VFS upon noticing that an inode needs to be refreshed from disk.
+Extended attributes allow the association of key/values pairs with files.
+n
+
+int setxattr(struct dentry *dentry,
+const char *name,
+const void *value,
+size_t size, int flags)
+
+Used by the VFS to set the extended attribute name to the value value on the file
+referenced by dentry.
+n
+
+ssize_t getxattr(struct dentry *dentry,
+const char *name,
+void *value, size_t size)
+
+Used by the VFS to copy into value the value of the extended attribute name for
+the specified file.
+n
+
+ssize_t listxattr(struct dentry *dentry,
+char *list, size_t size)
+
+Copies the list of all attributes for the specified file into the buffer list.
+n
+
+int removexattr(struct dentry *dentry,
+const char *name)
+
+Removes the given attribute from the given file.
+
+www.it-ebooks.info
+
+The Dentry Object
+
+The Dentry Object
+As discussed, the VFS treats directories as a type of file. In the path /bin/vi, both bin and
+vi are files—bin being the special directory file and vi being a regular file.An inode
+object represents each of these components. Despite this useful unification, the VFS often
+needs to perform directory-specific operations, such as path name lookup. Path name
+lookup involves translating each component of a path, ensuring it is valid, and following it
+to the next component.
+To facilitate this, the VFS employs the concept of a directory entry (dentry).A dentry is
+a specific component in a path. Using the previous example, /, bin, and vi are all dentry
+objects.The first two are directories and the last is a regular file.This is an important
+point: Dentry objects are all components in a path, including files. Resolving a path and
+walking its components is a nontrivial exercise, time-consuming and heavy on string
+operations, which are expensive to execute and cumbersome to code.The dentry object
+makes the whole process easier.
+Dentries might also include mount points. In the path /mnt/cdrom/foo, the components /, mnt, cdrom, and foo are all dentry objects.The VFS constructs dentry objects onthe-fly, as needed, when performing directory operations.
+Dentry objects are represented by struct dentry and defined in <linux/dcache.h>.
+Here is the structure, with comments describing each member:
+struct dentry {
+atomic_t
+d_count;
+/* usage count */
+unsigned int
+d_flags;
+/* dentry flags */
+spinlock_t
+d_lock;
+/* per-dentry lock */
+int
+d_mounted;
+/* is this a mount point? */
+struct inode
+*d_inode;
+/* associated inode */
+struct hlist_node
+d_hash;
+/* list of hash table entries */
+struct dentry
+*d_parent;
+/* dentry object of parent */
+struct qstr
+d_name;
+/* dentry name */
+struct list_head
+d_lru;
+/* unused list */
+union {
+struct list_head
+d_child;
+/* list of dentries within */
+struct rcu_head
+d_rcu;
+/* RCU locking */
+} d_u;
+struct list_head
+d_subdirs;
+/* subdirectories */
+struct list_head
+d_alias;
+/* list of alias inodes */
+unsigned long
+d_time;
+/* revalidate time */
+struct dentry_operations *d_op;
+/* dentry operations table */
+struct super_block
+*d_sb;
+/* superblock of file */
+void
+*d_fsdata;
+/* filesystem-specific data */
+unsigned char
+d_iname[DNAME_INLINE_LEN_MIN]; /* short name */
+};
+
+Unlike the previous two objects, the dentry object does not correspond to any sort of
+on-disk data structure.The VFS creates it on-the-fly from a string representation of a path
+
+www.it-ebooks.info
+
+275
+
+276
+
+Chapter 13 The Virtual Filesystem
+
+name. Because the dentry object is not physically stored on the disk, no flag in struct
+dentry specifies whether the object is modified (that is, whether it is dirty and needs to
+be written back to disk).
+
+Dentry State
+A valid dentry object can be in one of three states: used, unused, or negative.
+A used dentry corresponds to a valid inode (d_inode points to an associated inode)
+and indicates that there are one or more users of the object (d_count is positive).A used
+dentry is in use by the VFS and points to valid data and, thus, cannot be discarded.
+An unused dentry corresponds to a valid inode (d_inode points to an inode), but the
+VFS is not currently using the dentry object (d_count is zero). Because the dentry object
+still points to a valid object, the dentry is kept around—cached—in case it is needed
+again. Because the dentry has not been destroyed prematurely, the dentry need not be recreated if it is needed in the future, and path name lookups can complete quicker than if
+the dentry was not cached. If it is necessary to reclaim memory, however, the dentry can
+be discarded because it is not in active use.
+A negative dentry is not associated with a valid inode (d_inode is NULL) because either
+the inode was deleted or the path name was never correct to begin with.The dentry is
+kept around, however, so that future lookups are resolved quickly. For example, consider a
+daemon that continually tries to open and read a config file that is not present.The
+open() system calls continually returns ENOENT, but not until after the kernel constructs
+the path, walks the on-disk directory structure, and verifies the file’s inexistence. Because
+even this failed lookup is expensive, caching the “negative” results are worthwhile.
+Although a negative dentry is useful, it can be destroyed if memory is at a premium
+because nothing is actually using it.
+A dentry object can also be freed, sitting in the slab object cache, as discussed in the
+previous chapter. In that case, there is no valid reference to the dentry object in any VFS
+or any filesystem code.
+
+The Dentry Cache
+After the VFS layer goes through the trouble of resolving each element in a path name
+into a dentry object and arriving at the end of the path, it would be quite wasteful to
+throw away all that work. Instead, the kernel caches dentry objects in the dentry cache or,
+simply, the dcache.
+The dentry cache consists of three parts:
+n
+
+Lists of “used” dentries linked off their associated inode via the i_dentry field of
+the inode object. Because a given inode can have multiple links, there might be
+multiple dentry objects; consequently, a list is used.
+
+www.it-ebooks.info
+
+The Dentry Object
+
+n
+
+n
+
+A doubly linked “least recently used” list of unused and negative dentry objects.The
+list is inserted at the head, such that entries toward the head of the list are newer
+than entries toward the tail.When the kernel must remove entries to reclaim memory, the entries are removed from the tail; those are the oldest and presumably have
+the least chance of being used in the near future.
+A hash table and hashing function used to quickly resolve a given path into the
+associated dentry object.
+
+The hash table is represented by the dentry_hashtable array. Each element is a
+pointer to a list of dentries that hash to the same value.The size of this array depends on
+the amount of physical RAM in the system.
+The actual hash value is determined by d_hash().This enables filesystems to provide a
+unique hashing function.
+Hash table lookup is performed via d_lookup(). If a matching dentry object is found
+in the dcache, it is returned. On failure, NULL is returned.
+As an example, assume that you are editing a source file in your home directory,
+/home/dracula/src/the_sun_sucks.c. Each time this file is accessed (for example,
+when you first open it, later save it, compile it, and so on), the VFS must follow each
+directory entry to resolve the full path: /, home, dracula, src, and finally
+the_sun_sucks.c.To avoid this time-consuming operation each time this path name is
+accessed, the VFS can first try to look up the path name in the dentry cache. If the lookup
+succeeds, the required final dentry object is obtained without serious effort. Conversely, if
+the dentry is not in the dentry cache, the VFS must manually resolve the path by walking
+the filesystem for each component of the path.After this task is completed, the kernel
+adds the dentry objects to the dcache to speed up any future lookups.
+The dcache also provides the front end to an inode cache, the icache. Inode objects that
+are associated with dentry objects are not freed because the dentry maintains a positive
+usage count over the inode.This enables dentry objects to pin inodes in memory.As long
+as the dentry is cached, the corresponding inodes are cached, too. Consequently, when a
+path name lookup succeeds from cache, as in the previous example, the associated inodes
+are already cached in memory.
+Caching dentries and inodes is beneficial because file access exhibits both spatial and
+temporal locality. File access is temporal in that programs tend to access and reaccess the
+same files over and over.Thus when a file is accessed, there is a high probability that
+caching the associated dentries and inodes will result in a cache hit in the near future. File
+access is spatial in that programs tend to access multiple files in the same directory.Thus
+caching directories entries for one file have a high probability of a cache hit, as a related
+file is likely manipulated next.
+
+www.it-ebooks.info
+
+277
+
+278
+
+Chapter 13 The Virtual Filesystem
+
+Dentry Operations
+The dentry_operations structure specifies the methods that the VFS invokes on directory entries on a given filesystem.
+The dentry_operations structure is defined in <linux/dcache.h>:
+struct dentry_operations {
+int (*d_revalidate) (struct dentry *, struct nameidata *);
+int (*d_hash) (struct dentry *, struct qstr *);
+int (*d_compare) (struct dentry *, struct qstr *, struct qstr *);
+int (*d_delete) (struct dentry *);
+void (*d_release) (struct dentry *);
+void (*d_iput) (struct dentry *, struct inode *);
+char *(*d_dname) (struct dentry *, char *, int);
+};
+
+The methods are as follows:
+n
+
+int d_revalidate(struct dentry *dentry,
+struct nameidata *)
+
+Determines whether the given dentry object is valid.The VFS calls this function
+whenever it is preparing to use a dentry from the dcache. Most filesystems set this
+method to NULL because their dentry objects in the dcache are always valid.
+n
+
+int d_hash(struct dentry *dentry,
+struct qstr *name)
+
+Creates a hash value from the given dentry.The VFS calls this function whenever it
+adds a dentry to the hash table.
+n
+
+int d_compare(struct dentry *dentry,
+struct qstr *name1,
+struct qstr *name2)
+
+Called by the VFS to compare two filenames, name1 and name2. Most filesystems
+leave this at the VFS default, which is a simple string compare. For some filesystems,
+such as FAT, a simple string compare is insufficient.The FAT filesystem is not casesensitive and therefore needs to implement a comparison function that disregards
+case.This function requires the dcache_lock.
+n
+
+int d_delete (struct dentry *dentry)
+
+Called by the VFS when the specified dentry object’s d_count reaches zero.This
+function requires the dcache_lock and the dentry’s d_lock.
+n
+
+void d_release(struct dentry *dentry)
+
+Called by the VFS when the specified dentry is going to be freed.The default function does nothing.
+
+www.it-ebooks.info
+
+The File Object
+
+n
+
+void d_iput(struct dentry *dentry,
+struct inode *inode)
+
+Called by the VFS when a dentry object loses its associated inode (say, because the
+entry was deleted from the disk). By default, the VFS simply calls the iput() function to release the inode. If a filesystem overrides this function, it must also call
+iput() in addition to performing whatever filesystem-specific work it requires.
+
+The File Object
+The final primary VFS object that we shall look at is the file object.The file object is used
+to represent a file opened by a process.When we think of the VFS from the perspective of
+user-space, the file object is what readily comes to mind. Processes deal directly with files,
+not superblocks, inodes, or dentries. It is not surprising that the information in the file
+object is the most familiar (data such as access mode and current offset) or that the file
+operations are familiar system calls such as read() and write().
+The file object is the in-memory representation of an open file.The object (but not
+the physical file) is created in response to the open() system call and destroyed in
+response to the close() system call.All these file-related calls are actually methods
+defined in the file operations table. Because multiple processes can open and manipulate a
+file at the same time, there can be multiple file objects in existence for the same file.The
+file object merely represents a process’s view of an open file.The object points back to the
+dentry (which in turn points back to the inode) that actually represents the open file.The
+inode and dentry objects, of course, are unique.
+The file object is represented by struct file and is defined in <linux/fs.h>. Let’s
+look at the structure, again with comments added to describe each entry:
+struct file {
+union {
+struct list_head
+fu_list;
+/* list of file objects */
+struct rcu_head
+fu_rcuhead;
+/* RCU list after freeing */
+} f_u;
+struct path
+f_path;
+/* contains the dentry */
+struct file_operations *f_op;
+/* file operations table */
+spinlock_t
+f_lock;
+/* per-file struct lock */
+atomic_t
+f_count;
+/* file object’s usage count */
+unsigned int
+f_flags;
+/* flags specified on open */
+mode_t
+f_mode;
+/* file access mode */
+loff_t
+f_pos;
+/* file offset (file pointer) */
+struct fown_struct
+f_owner;
+/* owner data for signals */
+const struct cred
+*f_cred;
+/* file credentials */
+struct file_ra_state
+f_ra;
+/* read-ahead state */
+u64
+f_version;
+/* version number */
+void
+*f_security;
+/* security module */
+void
+*private_data; /* tty driver hook */
+
+www.it-ebooks.info
+
+279
+
+280
+
+Chapter 13 The Virtual Filesystem
+
+struct list_head
+spinlock_t
+struct address_space
+unsigned long
+
+f_ep_links;
+/* list of epoll links */
+f_ep_lock;
+/* epoll lock */
+*f_mapping;
+/* page cache mapping */
+f_mnt_write_state; /* debugging state */
+
+};
+
+Similar to the dentry object, the file object does not actually correspond to any ondisk data.Therefore, no flag in the object represents whether the object is dirty and needs
+to be written back to disk.The file object does point to its associated dentry object via
+the f_dentry pointer.The dentry in turn points to the associated inode, which reflects
+whether the file itself is dirty.
+
+File Operations
+As with all the other VFS objects, the file operations table is quite important.The operations associated with struct file are the familiar system calls that form the basis of the
+standard Unix system calls.
+The file object methods are specified in file_operations and defined in
+<linux/fs.h>:
+struct file_operations {
+struct module *owner;
+loff_t (*llseek) (struct file *, loff_t, int);
+ssize_t (*read) (struct file *, char __user *, size_t, loff_t *);
+ssize_t (*write) (struct file *, const char __user *, size_t, loff_t *);
+ssize_t (*aio_read) (struct kiocb *, const struct iovec *,
+unsigned long, loff_t);
+ssize_t (*aio_write) (struct kiocb *, const struct iovec *,
+unsigned long, loff_t);
+int (*readdir) (struct file *, void *, filldir_t);
+unsigned int (*poll) (struct file *, struct poll_table_struct *);
+int (*ioctl) (struct inode *, struct file *, unsigned int,
+unsigned long);
+long (*unlocked_ioctl) (struct file *, unsigned int, unsigned long);
+long (*compat_ioctl) (struct file *, unsigned int, unsigned long);
+int (*mmap) (struct file *, struct vm_area_struct *);
+int (*open) (struct inode *, struct file *);
+int (*flush) (struct file *, fl_owner_t id);
+int (*release) (struct inode *, struct file *);
+int (*fsync) (struct file *, struct dentry *, int datasync);
+int (*aio_fsync) (struct kiocb *, int datasync);
+int (*fasync) (int, struct file *, int);
+int (*lock) (struct file *, int, struct file_lock *);
+ssize_t (*sendpage) (struct file *, struct page *,
+int, size_t, loff_t *, int);
+unsigned long (*get_unmapped_area) (struct file *,
+unsigned long,
+
+www.it-ebooks.info
+
+File Operations
+
+unsigned long,
+unsigned long,
+unsigned long);
+int (*check_flags) (int);
+int (*flock) (struct file *, int, struct file_lock *);
+ssize_t (*splice_write) (struct pipe_inode_info *,
+struct file *,
+loff_t *,
+size_t,
+unsigned int);
+ssize_t (*splice_read) (struct file *,
+loff_t *,
+struct pipe_inode_info *,
+size_t,
+unsigned int);
+int (*setlease) (struct file *, long, struct file_lock **);
+};
+
+Filesystems can implement unique functions for each of these operations, or they can
+use a generic method if one exists.The generic methods tend to work fine on normal
+Unix-based filesystems.A filesystem is under no obligation to implement all these methods—although not implementing the basics is silly—and can simply set the method to
+NULL if not interested.
+Here are the individual operations:
+n
+
+loff_t llseek(struct file *file,
+loff_t offset, int origin)
+
+Updates the file pointer to the given offset. It is called via the llseek() system call.
+n
+
+ssize_t read(struct file *file,
+char *buf, size_t count,
+loff_t *offset)
+
+Reads count bytes from the given file at position offset into buf.The file pointer
+is then updated.This function is called by the read() system call.
+n
+
+ssize_t aio_read(struct kiocb *iocb,
+char *buf, size_t count,
+loff_t offset)
+
+Begins an asynchronous read of count bytes into buf of the file described in iocb.
+This function is called by the aio_read() system call.
+n
+
+ssize_t write(struct file *file,
+const char *buf, size_t count,
+loff_t *offset)
+
+Writes count bytes from buf into the given file at position offset.The file pointer
+is then updated.This function is called by the write() system call.
+
+www.it-ebooks.info
+
+281
+
+282
+
+Chapter 13 The Virtual Filesystem
+
+n
+
+ssize_t aio_write(struct kiocb *iocb,
+const char *buf,
+size_t count, loff_t offset)
+
+Begins an asynchronous write of count bytes into buf of the file described in iocb.
+This function is called by the aio_write() system call.
+n
+
+int readdir(struct file *file, void *dirent,
+filldir_t filldir)
+
+Returns the next directory in a directory listing.This function is called by the
+readdir() system call.
+n
+
+unsigned int poll(struct file *file,
+struct poll_table_struct *poll_table)
+
+Sleeps, waiting for activity on the given file. It is called by the poll() system call.
+n
+
+int ioctl(struct inode *inode,
+struct file *file,
+unsigned int cmd,
+unsigned long arg)
+
+Sends a command and argument pair to a device. It is used when the file is an open
+device node.This function is called from the ioctl() system call. Callers must hold
+the BKL.
+n
+
+int unlocked_ioctl(struct file *file,
+unsigned int cmd,
+unsigned long arg)
+
+Implements the same functionality as ioctl() but without needing to hold the
+BKL.The VFS calls unlocked_ioctl() if it exists in lieu of ioctl() when userspace invokes the ioctl() system call.Thus filesystems need implement only one,
+preferably unlocked_ioctl().
+n
+
+int compat_ioctl(struct file *file,
+unsigned int cmd,
+unsigned long arg)
+
+Implements a portable variant of ioctl() for use on 64-bit systems by 32-bit
+applications.This function is designed to be 32-bit safe even on 64-bit architectures, performing any necessary size conversions. New drivers should design their
+ioctl commands such that all are portable, and thus enable compat_ioctl() and
+unlocked_ioctl() to point to the same function. Like unlocked_ioctl(),
+compat_ioctl() does not hold the BKL.
+n
+
+int mmap(struct file *file,
+struct vm_area_struct *vma)
+
+Memory maps the given file onto the given address space and is called by the
+mmap() system call.
+
+www.it-ebooks.info
+
+File Operations
+
+n
+
+int open(struct inode *inode,
+struct file *file)
+
+Creates a new file object and links it to the corresponding inode object. It is called
+by the open() system call.
+n
+
+int flush(struct file *file)
+
+Called by the VFS whenever the reference count of an open file decreases. Its purpose is filesystem-dependent.
+n
+
+int release(struct inode *inode,
+struct file *file)
+
+Called by the VFS when the last remaining reference to the file is destroyed—for
+example, when the last process sharing a file descriptor calls close() or exits. Its
+purpose is filesystem-dependent.
+n
+
+int fsync(struct file *file,
+struct dentry *dentry,
+int datasync)
+
+Called by the fsync() system call to write all cached data for the file to disk.
+n
+
+int aio_fsync(struct kiocb *iocb,
+int datasync)
+
+Called by the aio_fsync() system call to write all cached data for the file associated with iocb to disk.
+n
+
+int fasync(int fd, struct file *file, int on)
+
+Enables or disables signal notification of asynchronous I/O.
+n
+
+int lock(struct file *file, int cmd,
+struct file_lock *lock)
+
+Manipulates a file lock on the given file.
+n
+
+ssize_t readv(struct file *file,
+const struct iovec *vector,
+unsigned long count,
+loff_t *offset)
+
+Called by the readv() system call to read from the given file and put the results
+into the count buffers described by vector.The file offset is then incremented.
+n
+
+ssize_t writev(struct file *file,
+const struct iovec *vector,
+unsigned long count,
+loff_t *offset)
+
+Called by the writev() system call to write from the count buffers described by
+vector into the file specified by file.The file offset is then incremented.
+n
+
+ssize_t sendfile(struct file *file,
+loff_t *offset,
+
+www.it-ebooks.info
+
+283
+
+284
+
+Chapter 13 The Virtual Filesystem
+
+size_t size,
+read_actor_t actor,
+void *target)
+
+Called by the sendfile() system call to copy data from one file to another. It performs the copy entirely in the kernel and avoids an extraneous copy to user-space.
+n
+
+ssize_t sendpage(struct file *file,
+struct page *page,
+int offset, size_t size,
+loff_t *pos, int more)
+
+Used to send data from one file to another.
+n
+
+unsigned long get_unmapped_area(struct file *file,
+unsigned long addr,
+unsigned long len,
+unsigned long offset,
+unsigned long flags)
+
+Gets unused address space to map the given file.
+n
+
+int check_flags(int flags)
+
+Used to check the validity of the flags passed to the fcntl() system call when the
+SETFL command is given.As with many VFS operations, filesystems need not
+implement check_flags(); currently, only NFS does so.This function enables
+filesystems to restrict invalid SETFL flags otherwise enabled by the generic fcntl()
+function. In the case of NFS, combining O_APPEND and O_DIRECT is not enabled.
+n
+
+int flock(struct file *filp,
+int cmd,
+struct file_lock *fl)
+
+Used to implement the flock() system call, which provides advisory locking.
+So Many Ioctls!
+Not long ago, there existed only a single ioctl method. Today, there are three methods.
+unlocked_ioctl() is the same as ioctl(), except it is called without the Big Kernel
+Lock (BKL). It is thus up to the author of that function to ensure proper synchronization.
+Because the BKL is a coarse-grained, inefficient lock, drivers should implement
+unlocked_ioctl() and not ioctl().
+compat_ioctl() is also called without the BKL, but its purpose is to provide a 32-bit com-
+
+patible ioctl method for 64-bit systems. How you implement it depends on your existing ioctl
+commands. Older drivers with implicitly sized types (such as long) should implement a
+compat_ioctl() method that works appropriately with 32-bit applications. This generally
+means translating the 32-bit values to the appropriate types for a 64-bit kernel. New drivers
+that have the luxury of designing their ioctl commands from scratch should ensure all their
+arguments and data are explicitly sized, safe for 32-bit apps on a 32-bit system, 32-bit apps
+on a 64-bit system, and 64-bit apps on a 64-bit system. These drivers can then point the
+compat_ioctl() function pointer at the same function as unlocked_ioctl().
+
+www.it-ebooks.info
+
+Data Structures Associated with Filesystems
+
+Data Structures Associated with Filesystems
+In addition to the fundamental VFS objects, the kernel uses other standard data structures
+to manage data related to filesystems.The first object is used to describe a specific variant
+of a filesystem, such as ext3, ext4, or UDF.The second data structure describes a mounted
+instance of a filesystem.
+Because Linux supports so many different filesystems, the kernel must have a special
+structure for describing the capabilities and behavior of each filesystem.The
+file_system_type structure, defined in <linux/fs.h>, accomplishes this:
+struct file_system_type {
+const char
+int
+
+*name;
+fs_flags;
+
+/* filesystem’s name */
+/* filesystem type flags */
+
+/* the following is used to read the superblock off the disk */
+struct super_block
+*(*get_sb) (struct file_system_type *, int,
+char *, void *);
+/* the following is used to terminate access to the superblock */
+void
+(*kill_sb) (struct super_block *);
+struct module
+*owner;
+/* module owning the filesystem */
+struct file_system_type *next;
+/* next file_system_type in list */
+struct list_head
+fs_supers; /* list of superblock objects */
+/* the remaining fields are used for runtime lock validation */
+struct lock_class_key
+s_lock_key;
+struct lock_class_key
+s_umount_key;
+struct lock_class_key
+i_lock_key;
+struct lock_class_key
+i_mutex_key;
+struct lock_class_key
+i_mutex_dir_key;
+struct lock_class_key
+i_alloc_sem_key;
+};
+
+The get_sb() function reads the superblock from the disk and populates the
+superblock object when the filesystem is loaded.The remaining functions describe the
+filesystem’s properties.
+There is only one file_system_type per filesystem, regardless of how many
+instances of the filesystem are mounted on the system, or whether the filesystem is even
+mounted at all.
+Things get more interesting when the filesystem is actually mounted, at which point
+the vfsmount structure is created.This structure represents a specific instance of a filesystem—in other words, a mount point.
+The vfsmount structure is defined in <linux/mount.h>. Here it is:
+struct vfsmount {
+struct list_head
+
+mnt_hash;
+
+/* hash table list */
+
+www.it-ebooks.info
+
+285
+
+286
+
+Chapter 13 The Virtual Filesystem
+
+struct vfsmount
+*mnt_parent;
+/* parent filesystem */
+struct dentry
+*mnt_mountpoint; /* dentry of this mount point */
+struct dentry
+*mnt_root;
+/* dentry of root of this fs */
+struct super_block *mnt_sb;
+/* superblock of this filesystem */
+struct list_head
+mnt_mounts;
+/* list of children */
+struct list_head
+mnt_child;
+/* list of children */
+int
+mnt_flags;
+/* mount flags */
+char
+*mnt_devname;
+/* device file name */
+struct list_head
+mnt_list;
+/* list of descriptors */
+struct list_head
+mnt_expire;
+/* entry in expiry list */
+struct list_head
+mnt_share;
+/* entry in shared mounts list */
+struct list_head
+mnt_slave_list; /* list of slave mounts */
+struct list_head
+mnt_slave;
+/* entry in slave list */
+struct vfsmount
+*mnt_master;
+/* slave’s master */
+struct mnt_namespace *mnt_namespace; /* associated namespace */
+int
+mnt_id;
+/* mount identifier */
+int
+mnt_group_id;
+/* peer group identifier */
+atomic_t
+mnt_count;
+/* usage count */
+int
+mnt_expiry_mark; /* is marked for expiration */
+int
+mnt_pinned;
+/* pinned count */
+int
+mnt_ghosts;
+/* ghosts count */
+atomic_t
+__mnt_writers;
+/* writers count */
+};
+
+The complicated part of maintaining the list of all mount points is the relation
+between the filesystem and all the other mount points.The various linked lists in
+vfsmount keep track of this information.
+The vfsmount structure also stores the flags, if any, specified on mount in the
+mnt_flags field.Table 13.1 is a list of the standard mount flags.
+Table 13.1
+
+Standard Mount Flags
+
+Flag
+
+Description
+
+MNT_NOSUID
+
+Forbids setuid and setgid flags on binaries on this filesystem
+
+MNT_NODEV
+
+Forbids access to device files on this filesystem
+
+MNT_NOEXEC
+
+Forbids execution of binaries on this filesystem
+
+These flags are most useful on removable devices that the administrator does not trust.
+They are defined in <linux/mount.h> along with other, lesser used, flags.
+
+Data Structures Associated with a Process
+Each process on the system has its own list of open files, root filesystem, current working
+directory, mount points, and so on.Three data structures tie together the VFS layer and
+the processes on the system: files_struct, fs_struct, and namespace.
+
+www.it-ebooks.info
+
+Data Structures Associated with a Process
+
+The files_struct is defined in <linux/fdtable.h>.This table’s address is pointed to
+by the files entry in the processor descriptor.All per-process information about open
+files and file descriptors is contained therein. Here it is, with comments:
+struct files_struct {
+atomic_t
+count;
+/* usage count */
+struct fdtable
+*fdt;
+/* pointer to other fd table */
+struct fdtable
+fdtab;
+/* base fd table */
+spinlock_t
+file_lock;
+/* per-file lock */
+int
+next_fd;
+/* cache of next available fd */
+struct embedded_fd_set close_on_exec_init; /* list of close-on-exec fds */
+struct embedded_fd_set open_fds_init
+/* list of open fds */
+struct file
+*fd_array[NR_OPEN_DEFAULT]; /* base files array */
+};
+
+The array fd_array points to the list of open file objects. Because NR_OPEN_DEFAULT
+is equal to BITS_PER_LONG, which is 64 on a 64-bit architecture; this includes room for
+64 file objects. If a process opens more than 64 file objects, the kernel allocates a new
+array and points the fdt pointer at it. In this fashion, access to a reasonable number of file
+objects is quick, taking place in a static array. If a process opens an abnormal number of
+files, the kernel can create a new array. If the majority of processes on a system opens
+more than 64 files, for optimum performance the administrator can increase the
+NR_OPEN_DEFAULT preprocessor macro to match.
+The second process-related structure is fs_struct, which contains filesystem information related to a process and is pointed at by the fs field in the process descriptor.The
+structure is defined in <linux/fs_struct.h>. Here it is, with comments:
+struct fs_struct {
+int
+users;
+rwlock_t
+lock;
+int
+umask;
+int
+in_exec;
+struct path root;
+struct path pwd;
+};
+
+/* user count */
+/* per-structure lock */
+/* umask */
+/* currently executing a file */
+/* root directory */
+/* current working directory */
+
+This structure holds the current working directory (pwd) and root directory of the
+current process.
+The third and final structure is the namespace structure, which is defined in
+<linux/mnt_namespace.h> and pointed at by the mnt_namespace field in the process
+descriptor. Per-process namespaces were added to the 2.4 Linux kernel.They enable each
+process to have a unique view of the mounted filesystems on the system—not just a
+unique root directory, but an entirely unique filesystem hierarchy. Here is the structure,
+with the usual comments:
+struct mnt_namespace {
+atomic_t
+struct vfsmount
+
+count; /* usage count */
+*root; /* root directory */
+
+www.it-ebooks.info
+
+287
+
+288
+
+Chapter 13 The Virtual Filesystem
+
+struct list_head
+wait_queue_head_t
+int
+
+list; /* list of mount points */
+poll; /* polling waitqueue */
+event; /* event count */
+
+};
+
+The list member specifies a doubly linked list of the mounted filesystems that make
+up the namespace.
+These data structures are linked from each process descriptor. For most processes, the
+process descriptor points to unique files_struct and fs_struct structures. For
+processes created with the clone flag CLONE_FILES or CLONE_FS, however, these
+structures are shared.3 Consequently, multiple process descriptors might point to the same
+files_struct or fs_struct structure.The count member of each structure provides a
+reference count to prevent destruction while a process is still using the structure.
+The namespace structure works the other way around. By default, all processes share
+the same namespace. (That is, they all see the same filesystem hierarchy from the same
+mount table.) Only when the CLONE_NEWNS flag is specified during clone() is the process
+given a unique copy of the namespace structure. Because most processes do not provide
+this flag, all the processes inherit their parents’ namespaces. Consequently, on many systems there is only one namespace, although the functionality is but a single CLONE_NEWNS
+flag away.
+
+Conclusion
+Linux supports a wide range of filesystems, from native filesystems, such as ext3 and ext4,
+to networked filesystems, such as NFS and Coda—more than 60 filesystems alone in the
+official kernel.The VFS layer provides these disparate filesystems with both a framework
+for their implementation and an interface for working with the standard system calls.The
+VFS layer, thus, both makes it clean to implement new filesystems in Linux and enables
+those filesystems to automatically interoperate via the standard Unix system calls.
+This chapter described the purpose of the VFS and discussed its various data structures,
+including the all-important inode, dentry, and superblock objects. Chapter 14,“The Block
+I/O Layer,” discusses how data physically ends up in a filesystem.
+
+Threads usually specify CLONE_FILES and CLONE_FS and, thus, share a single files_struct
+and fs_struct among themselves. Normal processes, on the other hand, do not specify these flags
+and consequently have their own filesystems information and open files tables.
+3
+
+www.it-ebooks.info
+
+
